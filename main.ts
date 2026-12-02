@@ -238,6 +238,12 @@ await runBars({
         }
         continue;
       }
+      if (a.pendingSell) {
+        // The exit sell was rejected (slippage or a missing bar at the fill
+        // open): send it again rather than stranding the position.
+        orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        continue;
+      }
       if (a.stage === 0) continue;
       const c = state.close(symbol);
       if (c === null) continue;
