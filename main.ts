@@ -1,19 +1,33 @@
 // Pyramid Rider: a confirmed-breakout trend engine for the four xStocks.
 //
-// One idea, applied per asset: a trend is only worth riding after it proves
-// itself twice. The first proof is a Donchian breakout (the close clears the
-// highest close of the prior channel) while the fast EMA sits above the slow
-// EMA. That buys a small first tranche. The second and third proofs are the
-// closes that follow: each tranche is added only when the close is higher
-// than the close that triggered the previous one, so size grows with the
-// trend, never ahead of it. Rides end on a trailing stop off the peak, a
-// take profit, a hard stop, or the trend filter failing.
+// The lesson of every tape this family of contests has published is that a
+// 1-minute pool price is mostly noise and a round trip costs about 42 bps,
+// so an engine that trades often donates its equity to fees. This engine
+// trades rarely and holds long:
 //
-// The race guardrail needs 20 filled orders. A confirmed-breakout engine can
-// go a whole quiet window without firing, so late in the window a small
-// scheduled round-trip fallback on the calmest asset tops the fill count up,
-// sized small enough that its round-trip cost stays a rounding error, and
-// timed so every exit sell still fills before the last batch.
+//   - Entry, per asset: the close clears the highest close of the prior 240
+//     bars (a Donchian breakout on a 4-hour channel, not a 30-bar wiggle)
+//     AND the trailing 240-bar return is above +20 bps, so the breakout is
+//     a trend resuming, not a bear-market rally. When several assets break
+//     out on the same bar, only the one with the strongest trailing return
+//     is taken.
+//   - Sizing is staged: a first tranche of half the ride's 40%-of-equity
+//     target, and the second half only when a later close is higher than
+//     the close that triggered the first. Size grows with the trend, never
+//     ahead of it. At most 3 rides run at once; the 50% weight cap binds
+//     before the target does.
+//   - Exits are slow on purpose: a 120-bar Donchian exit channel (the close
+//     falls under the lowest close of the prior 120 bars), a -150 bps hard
+//     stop, a trailing stop that arms at +150 bps over the average entry
+//     and fires 200 bps under the peak, a 240-bar cooldown after a ride
+//     ends, and a forced close late in the window so no exit is decided on
+//     the last batch.
+//
+// The race guardrail needs 20 filled orders. A rare-trade engine can go a
+// quiet window without reaching that, so late in the window a small
+// scheduled round-trip fallback tops the fill count up: 40 USDC, a 4-bar
+// hold, on an asset carrying no ride, timed so every exit sell still fills
+// before the last batch.
 //
 // Deterministic: a pure function of the bars and fills received. No clock,
 // no environment, no files, no randomness.
@@ -21,17 +35,15 @@
 import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
 const MAX_SLIPPAGE_BPS = 100;
-const CHANNEL = 30; // Donchian lookback in bars
-const EMA_FAST = 12;
-const EMA_SLOW = 48;
-const TARGET_BPS = 3000; // a full ride is 30% of equity, built in tranches
-const TRANCHES = [0.4, 0.35, 0.25]; // share of the target per stage
+const CHANNEL = 240; // Donchian entry channel and momentum lookback, in bars
+const EXIT_CHANNEL = 120; // Donchian exit channel
+const MIN_RET_BPS = 20; // trailing CHANNEL-bar return must clear this
+const TARGET_BPS = 4000; // a full ride is 40% of equity, in two tranches
 const MAX_RIDES = 3;
-const TRAIL_ARM_BPS = 40; // trailing stop arms at +40 bps over entry
-const TRAIL_OFF_BPS = 35; // and fires 35 bps under the peak
-const TAKE_PROFIT_BPS = 250;
-const STOP_LOSS_BPS = 60;
-const MAX_HOLD_BARS = 600;
+const STOP_LOSS_BPS = 150;
+const TRAIL_ARM_BPS = 150;
+const TRAIL_OFF_BPS = 200;
+const COOLDOWN_BARS = 240;
 const BREAKER_BPS = 1200; // stop opening rides after a 12% equity drawdown
 const LAST_BUY_SEQ = 1380;
 const FORCE_EXIT_SEQ = 1420;
@@ -40,16 +52,15 @@ const FALLBACK_TARGET_FILLS = 22;
 const FALLBACK_NOTIONAL = 40_000_000n; // 40 USDC
 const FALLBACK_HOLD_BARS = 4;
 const FALLBACK_GAP_BARS = 12;
-const FALLBACK_SYMBOL = 'SPYX';
 
 interface AssetState {
   closes: number[];
-  emaFast: number;
-  emaSlow: number;
-  stage: number; // 0 = flat, 1..3 = pyramid stage of the open ride
+  stage: number; // 0 = flat, 1 = first tranche in, 2 = full ride
   entrySeq: number;
+  entryPrice: number; // decision close of the first tranche
   lastTrancheClose: number;
   peakClose: number;
+  cooldownUntil: number;
   pendingSell: boolean;
 }
 
@@ -57,30 +68,33 @@ const assets = new Map<string, AssetState>();
 let fills = 0;
 let startEquity = 0n;
 let fallbackBuySeq = -1;
-let fallbackHolding = false;
+let fallbackSymbol: string | null = null;
 let nextFallbackSeq = FALLBACK_START_SEQ;
 
 function asset(symbol: string): AssetState {
   let a = assets.get(symbol);
   if (a === undefined) {
-    a = { closes: [], emaFast: 0, emaSlow: 0, stage: 0, entrySeq: -1, lastTrancheClose: 0, peakClose: 0, pendingSell: false };
+    a = { closes: [], stage: 0, entrySeq: -1, entryPrice: 0, lastTrancheClose: 0, peakClose: 0, cooldownUntil: -1, pendingSell: false };
     assets.set(symbol, a);
   }
   return a;
 }
 
-/** The average entry price of the open position, in raw price units, from its recorded cost. */
-function entryPrice(state: BarsState, symbol: string): number {
-  const p = state.positions.get(symbol);
-  const s = state.symbols.get(symbol);
-  if (p === undefined || s === undefined || p.qty === 0n) return 0;
-  const num = p.cost * 10n ** BigInt(s.qty_scale + s.price_scale);
-  const den = p.qty * 10n ** BigInt(state.hello.capital.quote_scale);
-  return Number(num / den);
-}
-
 function gainBps(now: number, ref: number): number {
   return ref > 0 ? ((now - ref) / ref) * 10_000 : 0;
+}
+
+/** Spend for the next tranche of a ride whose target is TARGET_BPS of equity. */
+function trancheSpend(state: BarsState, symbol: string, fraction: number): bigint {
+  const min = BigInt(state.hello.fees.min_notional_quote_units);
+  const target = (state.equity * BigInt(TARGET_BPS)) / 10_000n;
+  const held = state.positions.has(symbol) ? state.value(symbol, state.positions.get(symbol)!.qty) : 0n;
+  let spend = (target * BigInt(Math.round(fraction * 1000))) / 1000n;
+  if (spend > target - held) spend = target - held;
+  const room = state.weightRoom(symbol);
+  if (spend > room) spend = room;
+  if (spend > state.cash) spend = state.cash;
+  return spend >= min ? spend : 0n;
 }
 
 await runBars({
@@ -91,64 +105,67 @@ await runBars({
 
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
     for (const f of batch.fills) if (f.status === 'filled') fills++;
+    const seq = batch.seq;
 
-    // Fold this batch's closes into every asset's history first: decisions
-    // below read only data up to and including this close.
+    // Fold this batch's closes in first: decisions read only data up to and
+    // including this close. A missing, zero or non-numeric close leaves the
+    // history untouched, so a gap can never look like a price move.
     for (const { symbol } of state.hello.symbols) {
-      const a = asset(symbol);
       const c = state.close(symbol);
       if (c === null) continue;
       const x = Number(c);
       if (!Number.isFinite(x) || x <= 0) continue;
-      a.closes.push(x);
-      const kf = 2 / (EMA_FAST + 1);
-      const ks = 2 / (EMA_SLOW + 1);
-      a.emaFast = a.emaFast === 0 ? x : a.emaFast + kf * (x - a.emaFast);
-      a.emaSlow = a.emaSlow === 0 ? x : a.emaSlow + ks * (x - a.emaSlow);
+      asset(symbol).closes.push(x);
     }
 
     const orders: OrderInput[] = [];
-    const seq = batch.seq;
-    const drawnDown = startEquity > 0n && state.equity * 10_000n < startEquity * BigInt(10_000 - BREAKER_BPS);
 
-    // The fallback position is managed before the rides: it is one small
-    // round trip at a time on FALLBACK_SYMBOL and never pyramids.
-    if (fallbackHolding) {
-      const p = state.positions.get(FALLBACK_SYMBOL);
+    // The fallback position is one small round trip at a time and is closed
+    // before anything else is considered.
+    if (fallbackSymbol !== null) {
+      const p = state.positions.get(fallbackSymbol);
       if (p === undefined) {
-        fallbackHolding = false;
+        fallbackSymbol = null;
       } else if (seq >= fallbackBuySeq + FALLBACK_HOLD_BARS) {
-        orders.push({ side: 'sell', symbol: FALLBACK_SYMBOL, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        fallbackHolding = false;
+        orders.push({ side: 'sell', symbol: fallbackSymbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         nextFallbackSeq = seq + FALLBACK_GAP_BARS;
+        fallbackSymbol = null;
         return orders;
       } else {
         return orders;
       }
     }
 
-    // Exits first, for every ride whose reason has come.
+    // Exits, for every ride whose reason has come. A ride whose sell was
+    // rejected keeps its stage, so the exit is retried on the next bar
+    // instead of stranding the position.
     for (const { symbol } of state.hello.symbols) {
       const a = asset(symbol);
       const p = state.positions.get(symbol);
       if (p === undefined) {
-        if (a.stage > 0 && !a.pendingSell) a.stage = 0;
+        if (a.pendingSell) {
+          a.pendingSell = false;
+          a.cooldownUntil = seq + COOLDOWN_BARS;
+        }
         continue;
       }
-      if (a.stage === 0) continue; // not a ride position (fallback handled above)
+      if (a.stage === 0) continue;
       const c = state.close(symbol);
       if (c === null) continue;
       const now = Number(c);
       if (now > a.peakClose) a.peakClose = now;
-      const entry = entryPrice(state, symbol);
-      const gain = gainBps(now, entry);
-      const peakGain = gainBps(a.peakClose, entry);
+      const gain = gainBps(now, a.entryPrice);
+      const peakGain = gainBps(a.peakClose, a.entryPrice);
       let exit = false;
       if (gain <= -STOP_LOSS_BPS) exit = true;
-      if (gain >= TAKE_PROFIT_BPS) exit = true;
       if (peakGain >= TRAIL_ARM_BPS && gainBps(now, a.peakClose) <= -TRAIL_OFF_BPS) exit = true;
-      if (a.emaFast < a.emaSlow && a.closes.length > EMA_SLOW) exit = true;
-      if (seq - a.entrySeq >= MAX_HOLD_BARS) exit = true;
+      if (a.closes.length > EXIT_CHANNEL) {
+        let low = Infinity;
+        for (let i = a.closes.length - 1 - EXIT_CHANNEL; i < a.closes.length - 1; i++) {
+          if (a.closes[i]! < low) low = a.closes[i]!;
+        }
+        if (now < low) exit = true;
+      }
       if (seq >= FORCE_EXIT_SEQ) exit = true;
       if (exit) {
         orders.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
@@ -157,88 +174,73 @@ await runBars({
       }
     }
     if (orders.length > 0) return orders;
+
+    if (state.warmingUp || seq > LAST_BUY_SEQ) return orders;
+    if (startEquity > 0n && state.equity * 10_000n < startEquity * BigInt(10_000 - BREAKER_BPS)) return orders;
+
+    // Pyramid add: the second tranche is earned only by a close higher
+    // than the close that triggered the first.
     for (const { symbol } of state.hello.symbols) {
       const a = asset(symbol);
-      if (a.pendingSell && !state.positions.has(symbol)) a.pendingSell = false;
-    }
-
-    if (state.warmingUp || drawnDown || seq > LAST_BUY_SEQ) return orders;
-
-    // Pyramid adds: a ride already open earns its next tranche only when
-    // this close is higher than the close that triggered the last one.
-    for (const { symbol } of state.hello.symbols) {
-      const a = asset(symbol);
-      if (a.stage === 0 || a.stage >= TRANCHES.length) continue;
-      if (!state.positions.has(symbol)) continue;
+      if (a.stage !== 1 || !state.positions.has(symbol)) continue;
       const c = state.close(symbol);
       if (c === null) continue;
       const now = Number(c);
       if (now <= a.lastTrancheClose) continue;
-      const target = (state.equity * BigInt(TARGET_BPS)) / 10_000n;
-      const held = state.value(symbol, state.positions.get(symbol)!.qty);
-      const want = (target * BigInt(Math.round(TRANCHES[a.stage]! * 1000))) / 1000n;
-      const room = state.weightRoom(symbol);
-      let spend = want < room ? want : room;
-      if (spend > target - held) spend = target - held;
-      if (spend < BigInt(state.hello.fees.min_notional_quote_units)) continue;
-      if (spend > state.cash) spend = state.cash;
-      if (spend < BigInt(state.hello.fees.min_notional_quote_units)) continue;
+      const spend = trancheSpend(state, symbol, 0.5);
+      if (spend === 0n) continue;
       orders.push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      a.stage++;
+      a.stage = 2;
       a.lastTrancheClose = now;
       return orders;
     }
 
-    // New rides: a confirmed Donchian breakout inside an EMA uptrend.
+    // New rides: the strongest confirmed breakout on the bar, if a slot is
+    // free. One new ride per bar keeps entries staggered.
     const openRides = [...assets.values()].filter((a) => a.stage > 0).length;
     if (openRides < MAX_RIDES) {
-      let best: { symbol: string; strength: number } | null = null;
+      let best: { symbol: string; ret: number } | null = null;
       for (const { symbol } of state.hello.symbols) {
         const a = asset(symbol);
         if (a.stage > 0 || state.positions.has(symbol)) continue;
-        if (a.closes.length < CHANNEL + EMA_SLOW) continue;
+        if (seq < a.cooldownUntil) continue;
+        if (a.closes.length <= CHANNEL) continue;
         const now = a.closes[a.closes.length - 1]!;
+        const ret = gainBps(now, a.closes[a.closes.length - 1 - CHANNEL]!);
+        if (ret <= MIN_RET_BPS) continue;
         let high = 0;
         for (let i = a.closes.length - 1 - CHANNEL; i < a.closes.length - 1; i++) {
           if (a.closes[i]! > high) high = a.closes[i]!;
         }
         if (now <= high) continue;
-        if (!(a.emaFast > a.emaSlow) || now <= a.emaSlow) continue;
-        const strength = gainBps(now, high);
-        if (best === null || strength > best.strength) best = { symbol, strength };
+        if (best === null || ret > best.ret) best = { symbol, ret };
       }
       if (best !== null) {
-        const a = asset(best.symbol);
-        const target = (state.equity * BigInt(TARGET_BPS)) / 10_000n;
-        const room = state.weightRoom(best.symbol);
-        let spend = (target * BigInt(Math.round(TRANCHES[0]! * 1000))) / 1000n;
-        if (spend > room) spend = room;
-        if (spend > state.cash) spend = state.cash;
-        if (spend >= BigInt(state.hello.fees.min_notional_quote_units)) {
+        const spend = trancheSpend(state, best.symbol, 0.5);
+        if (spend > 0n) {
+          const a = asset(best.symbol);
           orders.push({ side: 'buy', symbol: best.symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
           a.stage = 1;
           a.entrySeq = seq;
-          a.lastTrancheClose = a.closes[a.closes.length - 1]!;
-          a.peakClose = a.lastTrancheClose;
+          a.entryPrice = a.closes[a.closes.length - 1]!;
+          a.lastTrancheClose = a.entryPrice;
+          a.peakClose = a.entryPrice;
           return orders;
         }
       }
     }
 
     // Guardrail fallback: only late, only while the fill count is short,
-    // and never on an asset carrying a ride.
-    if (
-      seq >= nextFallbackSeq &&
-      seq <= LAST_BUY_SEQ - FALLBACK_HOLD_BARS - 2 &&
-      fills < FALLBACK_TARGET_FILLS &&
-      !state.positions.has(FALLBACK_SYMBOL) &&
-      asset(FALLBACK_SYMBOL).stage === 0 &&
-      state.cash >= FALLBACK_NOTIONAL &&
-      state.weightRoom(FALLBACK_SYMBOL) >= FALLBACK_NOTIONAL
-    ) {
-      orders.push({ side: 'buy', symbol: FALLBACK_SYMBOL, notional_quote_units: FALLBACK_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      fallbackHolding = true;
-      fallbackBuySeq = seq;
+    // and only on an asset carrying no ride.
+    if (seq >= nextFallbackSeq && seq <= LAST_BUY_SEQ - FALLBACK_HOLD_BARS - 2 && fills < FALLBACK_TARGET_FILLS) {
+      for (const { symbol } of state.hello.symbols) {
+        if (state.positions.has(symbol) || asset(symbol).stage > 0) continue;
+        if (state.cash < FALLBACK_NOTIONAL || state.weightRoom(symbol) < FALLBACK_NOTIONAL) continue;
+        orders.push({ side: 'buy', symbol, notional_quote_units: FALLBACK_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        fallbackSymbol = symbol;
+        fallbackBuySeq = seq;
+        break;
+      }
     }
     return orders;
   },
